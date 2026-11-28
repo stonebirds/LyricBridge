@@ -10,9 +10,9 @@
 
 ## 当前状态
 
-- Android Studio 初始工程：Kotlin + Jetpack Compose。
-- 已归档项目方案，并安装项目级 feature-development 技能。
-- 媒体监听、歌词、BLE、Wi-Fi 和音乐屏固件功能尚未实现。
+- Android 已实现媒体会话读取、本地 LRC 导入和珊瑚橙屏幕预览。
+- Android 已加入扫码、附近 BLE 搜索、局域网搜索及手动地址。Wi-Fi 配对握手已实现，设备端真实扫码与配对待实机验证。
+- [V0.1 实施计划](docs/task/2026-11/v0.1-implementation.md) 跟踪 BLE 短码、歌词上屏和小智界面切换。
 - 外部 App 的兼容测试结果不代表 LyricBridge 已完成相应功能。
 - 小智固件源码与完整硬件交接资料尚未纳入本仓库。
 
