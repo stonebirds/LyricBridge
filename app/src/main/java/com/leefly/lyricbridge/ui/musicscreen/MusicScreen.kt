@@ -1,7 +1,12 @@
 package com.leefly.lyricbridge.ui.musicscreen
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,10 +22,10 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,43 +34,65 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.core.app.NotificationManagerCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.LifecycleOwner
-import com.leefly.lyricbridge.media.MediaNotificationListener
+import androidx.core.content.ContextCompat
+import com.leefly.lyricbridge.media.MediaAccess
 import com.leefly.lyricbridge.ui.components.ScreenPreview
 
 @Composable
 fun MusicScreen(state: MusicScreenState, onAppearance: () -> Unit) {
     val context = LocalContext.current
-    var authorized by remember(context) {
-        mutableStateOf(context.packageName in NotificationManagerCompat.getEnabledListenerPackages(context))
-    }
-    DisposableEffect(context) {
-        val lifecycle = (context as? LifecycleOwner)?.lifecycle
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                authorized = context.packageName in NotificationManagerCompat.getEnabledListenerPackages(context)
-            }
-        }
-        lifecycle?.addObserver(observer)
-        onDispose { lifecycle?.removeObserver(observer) }
-    }
     val playback = state.playback
     var showPlayers by remember { mutableStateOf(false) }
+    val notificationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) {
+        state.onScreenSyncChange(true)
+    }
 
     Column(
         Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Text("音乐屏", style = MaterialTheme.typography.headlineMedium)
+        Box {
+            OutlinedButton(onClick = { showPlayers = true }) {
+                Text(state.selectedPlayer?.let(::playerLabel) ?: "自动选择播放器")
+            }
+            DropdownMenu(expanded = showPlayers, onDismissRequest = { showPlayers = false }) {
+                DropdownMenuItem(
+                    text = { Text("自动选择播放器") },
+                    onClick = {
+                        state.onSelectPlayer(null)
+                        showPlayers = false
+                    },
+                )
+                for (player in state.players) {
+                    DropdownMenuItem(
+                        text = { Text(playerLabel(player)) },
+                        onClick = {
+                            state.onSelectPlayer(player)
+                            showPlayers = false
+                        },
+                    )
+                }
+            }
+        }
         if (playback == null) {
-            Text(if (authorized) "打开播放器开始听歌" else "开启通知使用权后可读取歌曲和播放进度")
-            if (!authorized) {
+            val status = when (state.mediaAccess) {
+                MediaAccess.Waiting -> "正在读取播放器"
+                MediaAccess.NeedsPermission -> "开启通知使用权后可读取歌曲和播放进度"
+                MediaAccess.Unavailable -> "暂时无法读取系统媒体会话"
+                MediaAccess.Ready -> state.selectedPlayer?.let {
+                    "等待 ${playerLabel(it)} 播放音乐"
+                } ?: "打开播放器开始听歌"
+            }
+            Text(status)
+            if (state.mediaAccess == MediaAccess.NeedsPermission) {
                 Button(onClick = { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }) {
                     Text("开启通知使用权")
                 }
+            } else if (state.mediaAccess != MediaAccess.Waiting) {
+                TextButton(onClick = state.onRefreshPlayer) { Text("刷新播放器") }
             }
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -82,37 +109,32 @@ fun MusicScreen(state: MusicScreenState, onAppearance: () -> Unit) {
                 )
             }
         }
-        if (state.players.isNotEmpty()) {
-            Box {
-                OutlinedButton(onClick = { showPlayers = true }) {
-                    Text(state.selectedPlayer?.let(::playerLabel) ?: "自动选择播放器")
-                }
-                DropdownMenu(expanded = showPlayers, onDismissRequest = { showPlayers = false }) {
-                    DropdownMenuItem(
-                        text = { Text("自动选择") },
-                        onClick = {
-                            MediaNotificationListener.selectPlayer(null)
-                            showPlayers = false
-                        },
-                    )
-                    for (player in state.players) {
-                        DropdownMenuItem(
-                            text = { Text(playerLabel(player)) },
-                            onClick = {
-                                MediaNotificationListener.selectPlayer(player)
-                                showPlayers = false
-                            },
-                        )
-                    }
-                }
-            }
-        }
 
         Text("本地屏幕预览", style = MaterialTheme.typography.titleSmall)
         ScreenPreview(
             playback?.title, state.frame, state.positionMs, playback?.durationMs ?: 0,
             modifier = Modifier.align(Alignment.CenterHorizontally).sizeIn(maxWidth = 300.dp).fillMaxWidth(),
         )
+        Button(
+            onClick = {
+                if (!state.screenSyncEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    state.onScreenSyncChange(!state.screenSyncEnabled)
+                }
+            },
+            enabled = state.hasPairedScreen,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(if (state.screenSyncEnabled) "停止同步" else "同步到桌面屏")
+        }
+        state.screenSyncStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        if (!state.hasPairedScreen) {
+            Text("请先在设备页扫描桌面屏二维码", style = MaterialTheme.typography.bodySmall)
+        }
         HorizontalDivider()
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Column {
@@ -123,7 +145,22 @@ fun MusicScreen(state: MusicScreenState, onAppearance: () -> Unit) {
         }
         HorizontalDivider()
         Text("歌词工具", style = MaterialTheme.typography.titleMedium)
-        OutlinedButton(onClick = state.onImport, enabled = playback != null) { Text("导入 LRC") }
+        state.lyricStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("在线歌词")
+                Text("向 LRCLIB 提供歌名和歌手以查词", style = MaterialTheme.typography.bodySmall)
+            }
+            Switch(checked = state.onlineLyricsEnabled, onCheckedChange = state.onOnlineLyricsChange)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = state.onImport, enabled = playback != null) { Text("导入 LRC") }
+            if (state.canRetryLyrics) TextButton(onClick = state.onRetryLyrics) { Text("重试查词") }
+        }
         if (state.lyricLoaded) {
             Text("歌词偏移 ${state.offsetMs} ms")
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -16,7 +16,28 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
 import java.util.UUID
 
-data class NearbyScreen(val address: String, val name: String)
+data class NearbyScreen(
+    val address: String,
+    val name: String,
+    val deviceId: String?,
+    val protocolVersion: Int?,
+    val paired: Boolean,
+)
+
+internal data class BleAdvertisement(
+    val deviceId: String,
+    val protocolVersion: Int,
+    val paired: Boolean,
+)
+
+internal fun parseBleAdvertisement(data: ByteArray?): BleAdvertisement? {
+    if (data == null || data.size != advertisementSize) return null
+    val version = data[0].toInt() and 0xff
+    val flags = data[1].toInt() and 0xff
+    val deviceId = data.copyOfRange(2, data.size).toString(Charsets.US_ASCII)
+    if (!deviceId.matches(Regex("[0-9a-f]{12}"))) return null
+    return BleAdvertisement(deviceId, version, flags and pairedFlag != 0)
+}
 
 class BleDiscovery(private val context: Context) {
     val permissions: Array<String>
@@ -47,7 +68,18 @@ class BleDiscovery(private val context: Context) {
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val name = result.scanRecord?.deviceName ?: "LyricBridge 屏幕"
-                trySend(NearbyScreen(result.device.address, name))
+                val advertisement = parseBleAdvertisement(
+                    result.scanRecord?.getManufacturerSpecificData(manufacturerId),
+                )
+                trySend(
+                    NearbyScreen(
+                        address = result.device.address,
+                        name = name,
+                        deviceId = advertisement?.deviceId,
+                        protocolVersion = advertisement?.protocolVersion,
+                        paired = advertisement?.paired == true,
+                    ),
+                )
             }
 
             override fun onScanFailed(errorCode: Int) {
@@ -62,5 +94,9 @@ class BleDiscovery(private val context: Context) {
 
     companion object {
         val serviceUuid: ParcelUuid = ParcelUuid(UUID.fromString("680e5301-8e19-4d40-9295-589ee0830e51"))
+        const val manufacturerId = 0xffff
     }
 }
+
+private const val advertisementSize = 14
+private const val pairedFlag = 1

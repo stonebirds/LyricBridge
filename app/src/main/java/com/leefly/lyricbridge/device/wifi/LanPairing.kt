@@ -27,9 +27,20 @@ object LanPairing {
     }
 
     internal fun signature(token: String, purpose: String, deviceId: String, nonce: String): String =
+        signature(token, "lyricbridge/1:$purpose:$deviceId:$nonce")
+
+    internal fun payloadSignature(
+        token: String,
+        purpose: String,
+        deviceId: String,
+        nonce: String,
+        payload: String,
+    ): String = signature(token, "lyricbridge/1:$purpose:$deviceId:$nonce:$payload")
+
+    private fun signature(token: String, message: String): String =
         Mac.getInstance("HmacSHA256").run {
             init(SecretKeySpec(token.toByteArray(Charsets.US_ASCII), "HmacSHA256"))
-            doFinal("lyricbridge/1:$purpose:$deviceId:$nonce".toByteArray(Charsets.US_ASCII)).hex()
+            doFinal(message.toByteArray(Charsets.UTF_8)).hex()
         }
 
     private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }

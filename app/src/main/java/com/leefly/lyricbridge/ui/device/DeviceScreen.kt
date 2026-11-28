@@ -1,5 +1,6 @@
 package com.leefly.lyricbridge.ui.device
 
+import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -7,7 +8,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
@@ -26,22 +26,22 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
 import com.leefly.lyricbridge.device.DeviceAddress
 import com.leefly.lyricbridge.device.PairingCode
 import com.leefly.lyricbridge.device.PairedScreenStore
 import com.leefly.lyricbridge.device.wifi.LanPairing
 import com.leefly.lyricbridge.device.ble.BleDiscovery
+import com.leefly.lyricbridge.device.ble.BlePairing
 import com.leefly.lyricbridge.device.ble.NearbyScreen
 import com.leefly.lyricbridge.device.wifi.LanDiscovery
-import com.leefly.lyricbridge.device.wifi.LanNetwork
 import com.leefly.lyricbridge.device.wifi.LanDiscoveryEvent
+import com.leefly.lyricbridge.device.wifi.LanNetwork
+import com.leefly.lyricbridge.device.wifi.LanScreen
 import com.leefly.lyricbridge.device.wifi.ScreenInfoClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -50,17 +50,16 @@ import kotlinx.coroutines.withTimeoutOrNull
 fun DeviceScreen() {
     val context = LocalContext.current
     val bluetooth = remember(context) { BleDiscovery(context.applicationContext) }
+    val bluetoothPairing = remember(context) { BlePairing(context.applicationContext) }
     val lan = remember(context) { LanDiscovery(context.applicationContext) }
     val scope = rememberCoroutineScope()
     val localNetwork = remember(context) { LanNetwork(context.applicationContext) }
     val profile = remember(context) { PairedScreenStore(context.applicationContext) }
-    var pairedId by remember { mutableStateOf(profile.deviceId()) }
+    var pairedScreen by remember { mutableStateOf(profile.load()) }
     var pairing by remember { mutableStateOf<PairingCode?>(null) }
     var pairingNonce by remember { mutableStateOf<String?>(null) }
     var nearby by remember { mutableStateOf(emptyMap<String, NearbyScreen>()) }
-    var local by remember { mutableStateOf(emptySet<String>()) }
-    var selected by remember { mutableStateOf<NearbyScreen?>(null) }
-    var shortCode by remember { mutableStateOf("") }
+    var local by remember { mutableStateOf(emptyMap<String, LanScreen>()) }
     var address by remember { mutableStateOf("") }
     var scanBluetooth by remember { mutableIntStateOf(0) }
     var scanLan by remember { mutableIntStateOf(0) }
@@ -78,9 +77,9 @@ fun DeviceScreen() {
             try {
                 withContext(Dispatchers.IO) {
                     val key = LanPairing.pair(localNetwork.forAddress(ip), ip, code, nonce)
-                    profile.save(code.deviceId, ip, key)
+                    profile.saveWifi(code.deviceId, ip, key)
                 }
-                pairedId = code.deviceId
+                pairedScreen = profile.load()
                 pairing = null
                 pairingNonce = null
                 qrStatus = "已添加桌面屏"
@@ -94,8 +93,9 @@ fun DeviceScreen() {
         }
     }
 
-    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
-        result.contents?.let { contents ->
+    val scanner = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        result.data?.getStringExtra(PairingScannerActivity.ERROR)?.let { qrStatus = it }
+        result.data?.getStringExtra(PairingScannerActivity.CONTENT)?.let { contents ->
             val scanned = PairingCode.parse(contents)
             if (pairing?.token != scanned?.token || pairing?.deviceId != scanned?.deviceId) {
                 pairingNonce = scanned?.let { LanPairing.newNonce() }
@@ -113,12 +113,15 @@ fun DeviceScreen() {
     LaunchedEffect(scanBluetooth) {
         if (scanBluetooth == 0) return@LaunchedEffect
         nearby = emptyMap()
-        selected = null
-        shortCode = ""
         bluetoothStatus = "正在搜索蓝牙设备"
         try {
             withTimeoutOrNull(10_000L) {
-                bluetooth.scan().collect { screen -> nearby = nearby + (screen.address to screen) }
+                bluetooth.scan().collect { screen ->
+                    nearby = nearby.filterValues { existing ->
+                        existing.address != screen.address &&
+                            (screen.deviceId == null || existing.deviceId != screen.deviceId)
+                    } + (screen.address to screen)
+                }
             }
             bluetoothStatus = if (nearby.isEmpty()) "未发现附近的 LyricBridge 屏幕" else "搜索完成"
         } catch (exception: CancellationException) {
@@ -130,14 +133,16 @@ fun DeviceScreen() {
 
     LaunchedEffect(scanLan) {
         if (scanLan == 0) return@LaunchedEffect
-        local = emptySet()
+        local = emptyMap()
         lanStatus = "正在搜索同一局域网的设备"
         try {
             withTimeoutOrNull(8_000L) {
                 lan.scan().collect { event ->
                     local = when (event) {
-                        is LanDiscoveryEvent.Found -> local + event.name
-                        is LanDiscoveryEvent.Lost -> local - event.name
+                        is LanDiscoveryEvent.Found -> local + (event.screen.deviceId to event.screen)
+                        is LanDiscoveryEvent.Lost -> local.filterValues {
+                            it.serviceName != event.serviceName
+                        }
                     }
                 }
             }
@@ -154,14 +159,15 @@ fun DeviceScreen() {
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Text("设备", style = MaterialTheme.typography.headlineMedium)
-        Text(if (pairedId == null) "设备尚未配对" else "已添加桌面屏 · $pairedId", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            pairedScreen?.let {
+                if (it.address == null) "已配对桌面屏 · ${it.deviceId} · 等待局域网地址"
+                else "已添加桌面屏 · ${it.deviceId}"
+            } ?: "设备尚未配对",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         Button(enabled = !checking, onClick = {
-            val options = ScanOptions()
-                .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                .setPrompt("请对准桌面屏的配对二维码")
-                .setBeepEnabled(false)
-                .setOrientationLocked(false)
-            scanner.launch(options)
+            scanner.launch(Intent(context, PairingScannerActivity::class.java))
         }, modifier = Modifier.fillMaxWidth()) { Text("扫描桌面屏二维码") }
         qrStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
 
@@ -172,30 +178,87 @@ fun DeviceScreen() {
         }) { Text("搜索附近设备") }
         bluetoothStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         for (screen in nearby.values) {
-            TextButton(onClick = {
-                selected = screen
-                shortCode = ""
-            }) { Text("${screen.name}  ·  ${screen.address.takeLast(5)}") }
-        }
-        selected?.let {
-            OutlinedTextField(
-                value = shortCode,
-                onValueChange = { code -> shortCode = code.filter { digit -> digit in '0'..'9' }.take(6) },
-                label = { Text("屏幕上的 6 位配对码") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                singleLine = true,
-                supportingText = {
-                    Text(if (PairingCode.isShortCode(shortCode)) "已输入 6 位，等待固件配对支持" else "输入短码以准备配对")
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
+            val alreadyPaired = screen.deviceId != null && screen.deviceId == pairedScreen?.deviceId
+            TextButton(enabled = !checking, onClick = {
+                if (screen.protocolVersion != null && screen.protocolVersion != 1) {
+                    bluetoothStatus = "该设备的蓝牙协议版本暂不兼容"
+                } else {
+                    checking = true
+                    bluetoothStatus = if (alreadyPaired) {
+                        "正在验证 ${screen.name} 的蓝牙绑定"
+                    } else {
+                        "正在连接 ${screen.name}，请留意系统配对窗口"
+                    }
+                    scope.launch {
+                        try {
+                            val result = bluetoothPairing.pair(screen)
+                            profile.saveBle(result.deviceId, result.address, result.key)
+                            pairedScreen = profile.load()
+                            bluetoothStatus = if (alreadyPaired) {
+                                "蓝牙绑定已恢复；歌词仍通过当前可用的局域网通道同步"
+                            } else {
+                                "蓝牙配对成功；同一 Wi-Fi 下发现设备后可同步歌词"
+                            }
+                        } catch (_: TimeoutCancellationException) {
+                            bluetoothStatus = "蓝牙配对超时，可重新点击设备再试"
+                        } catch (exception: CancellationException) {
+                            throw exception
+                        } catch (exception: Exception) {
+                            bluetoothStatus = exception.localizedMessage ?: "蓝牙配对失败"
+                        } finally {
+                            checking = false
+                        }
+                    }
+                }
+            }) {
+                Text(
+                    "${screen.name} · ${screen.address.takeLast(5)}" +
+                        if (alreadyPaired) " · 已配对" else "",
+                )
+            }
         }
 
         HorizontalDivider()
         Text("局域网设备", style = MaterialTheme.typography.titleMedium)
         OutlinedButton(onClick = { scanLan++ }) { Text("搜索同网络设备") }
         lanStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-        for (name in local.sorted()) Text(name, style = MaterialTheme.typography.bodyMedium)
+        for (screen in local.values.sortedBy { it.serviceName }) {
+            val alreadyPaired = screen.deviceId == pairedScreen?.deviceId
+            TextButton(onClick = {
+                address = screen.address.displayText()
+                if (screen.protocolVersion != 1) {
+                    lanStatus = "该设备的局域网协议版本暂不兼容"
+                } else if (alreadyPaired) {
+                    checking = true
+                    lanStatus = "正在验证 ${screen.serviceName} 的已配对身份"
+                    scope.launch {
+                        try {
+                            val saved = profile.load() ?: error("配对记录不存在")
+                            withContext(Dispatchers.IO) {
+                                ScreenInfoClient.verifyPaired(
+                                    localNetwork.forAddress(screen.address),
+                                    screen.address,
+                                    saved,
+                                )
+                            }
+                            profile.updateWifiAddress(screen.deviceId, screen.address)
+                            pairedScreen = profile.load()
+                            lanStatus = "已恢复与 ${screen.serviceName} 的局域网连接"
+                        } catch (exception: CancellationException) {
+                            throw exception
+                        } catch (_: Exception) {
+                            lanStatus = "设备身份验证失败，请确认选择的是已配对屏幕"
+                        } finally {
+                            checking = false
+                        }
+                    }
+                } else {
+                    lanStatus = "已找到 ${screen.serviceName}，请扫描它屏幕上的二维码完成安全配对"
+                }
+            }) {
+                Text("${screen.serviceName} · ${screen.address.host}" + if (alreadyPaired) " · 已配对" else "")
+            }
+        }
         OutlinedTextField(
             value = address,
             onValueChange = { address = it.take(24) },
@@ -216,7 +279,17 @@ fun DeviceScreen() {
                 scope.launch {
                     try {
                         val screen = withContext(Dispatchers.IO) { ScreenInfoClient.query(localNetwork.forAddress(parsed), parsed) }
-                        lookupStatus = "已找到 ${screen.name}，扫描桌面屏二维码配对"
+                        if (screen.id == pairedScreen?.deviceId) {
+                            val saved = profile.load() ?: error("配对记录不存在")
+                            withContext(Dispatchers.IO) {
+                                ScreenInfoClient.verifyPaired(localNetwork.forAddress(parsed), parsed, saved)
+                            }
+                            profile.updateWifiAddress(screen.id, parsed)
+                            pairedScreen = profile.load()
+                            lookupStatus = "已恢复与 ${screen.name} 的局域网连接"
+                        } else {
+                            lookupStatus = "已找到 ${screen.name}，扫描桌面屏二维码配对"
+                        }
                     } catch (exception: CancellationException) {
                         throw exception
                     } catch (_: Exception) {
@@ -230,3 +303,6 @@ fun DeviceScreen() {
         lookupStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
     }
 }
+
+private fun DeviceAddress.displayText(): String =
+    if (port == DeviceAddress.defaultPort) host else "$host:$port"
